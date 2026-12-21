@@ -1,0 +1,44 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.env
+*.env.*
+!.env.example
+!deploy/backend.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+# Local data and recovery files
+/media/
+/staticfiles/
+.media-migration/
+*media-migration-journal*
+*media-migration-manifest*
+*.dump
+*.pgdump
+*.backup
+*.bak
+*.sql
+!**/migrations/*.sql
+*.sqlite3
+.codex-*
+*backup*.zip
+*source*.zip
+# Generated files
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage*
+htmlcov/
+*.log
+logs/
+test-results/
+node_modules/
+.DS_Store

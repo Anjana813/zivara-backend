@@ -1,0 +1,22 @@
+[Unit]
+Description=ZIVARA Django application
+After=network.target
+
+[Service]
+Type=simple
+User=zivara
+Group=zivara
+WorkingDirectory=/srv/zivara-backend
+EnvironmentFile=/etc/zivara/backend.env
+Environment=DJANGO_SETTINGS_MODULE=config.production
+ExecStart=/srv/zivara-backend/venv/bin/gunicorn config.wsgi:application --bind 127.0.0.1:8000 --workers 3 --timeout 60 --error-logfile -
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/srv/zivara-backend/media
+
+[Install]
+WantedBy=multi-user.target
