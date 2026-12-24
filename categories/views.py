@@ -209,7 +209,7 @@ class CustomerCategoryListView(generics.ListAPIView):
             is_active=True,
             is_deleted=False
         ).order_by(
-            "name",
+            "created_at",
             "id"
         )
 
