@@ -1,4 +1,7 @@
 from decimal import Decimal
+import hashlib
+import hmac
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from unittest.mock import patch
@@ -6,18 +9,19 @@ from uuid import uuid4
 
 from django.db import close_old_connections
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings, skipUnlessDBFeature
+from django.utils import timezone
 from rest_framework.exceptions import APIException, NotFound, ValidationError
 from rest_framework.test import APIClient
 
 from accounts.models import User
 from categories.models import Category
-from orders.models import Order, OrderItem
+from orders.models import Order, OrderItem, ReturnRequest, ReturnItem, ReturnTracking
 from products.models import Product, ProductVariant, StockMovement
 from wallet.services import credit_wallet, reserve_wallet_balance, release_wallet_reservation
 from wallet.models import Wallet, WalletTransaction
 from promotions.models import Coupon, CouponUsage
 from promotions.services import reserve_coupon_for_order
-from .models import Payment, GatewayPaymentAttempt
+from .models import Payment, GatewayPaymentAttempt, RefundAttempt
 from .services import (retry_online_payment, release_online_retry, process_captured_payment,
                        record_failed_online_attempt, _ensure_gateway_order_retryable)
 
@@ -267,3 +271,166 @@ class GatewayRetryValidationTests(SimpleTestCase):
         client.order.payments.return_value = {"items": [{"order_id": "order_test", "status": "failed"}]}
         with self.assertRaises(ValidationError):
             _ensure_gateway_order_retryable(client, order)
+
+
+@override_settings(RAZORPAY_WEBHOOK_SECRET="refund-webhook-test")
+class RefundWebhookReconciliationTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="refund-webhook@example.test", full_name="Refund Customer", password="test",
+        )
+        category = Category.objects.create(name="Refund webhook category")
+        product = Product.objects.create(name="Refund webhook product", category=category, is_active=True)
+        variant = ProductVariant.objects.create(product=product, colour="Gold", price="100.00", stock=2)
+        self.order = Order.objects.create(
+            user=self.user, total_amount=100, final_amount=100,
+            order_status="cancelled", idempotency_key=uuid4(),
+        )
+        self.item = OrderItem.objects.create(
+            order=self.order, variant=variant, product_name=product.name,
+            variant_details="Gold", quantity=1, unit_price=100, total_price=100,
+        )
+        self.payment = Payment.objects.create(
+            order=self.order, payment_method="Online", payment_status="refund_pending",
+            amount=100, razorpay_order_id="order_refund_webhook",
+            razorpay_payment_id="pay_refund_webhook", paid_at=timezone.now(),
+        )
+        self.client = APIClient()
+
+    def deliver(self, event, refund):
+        body = json.dumps({
+            "event": event,
+            "payload": {"refund": {"entity": refund}},
+        }).encode()
+        signature = hmac.new(b"refund-webhook-test", body, hashlib.sha256).hexdigest()
+        return self.client.generic(
+            "POST", "/api/payments/razorpay-webhook/", body,
+            content_type="application/json", HTTP_X_RAZORPAY_SIGNATURE=signature,
+        )
+
+    def cancellation_refund(self, *, status="pending"):
+        from unittest.mock import Mock
+        from .services import process_online_refund
+
+        receipt = f"zivara_refund_{self.payment.pk}"
+        client = Mock()
+        client.payment.fetch.return_value = {
+            "id": self.payment.razorpay_payment_id,
+            "order_id": self.payment.razorpay_order_id,
+            "amount": 10000, "currency": "INR", "status": "captured",
+        }
+        client.payment.fetch_multiple_refund.return_value = {"items": []}
+        client.payment.refund.return_value = {
+            "id": "rfnd_cancel_webhook", "payment_id": self.payment.razorpay_payment_id,
+            "amount": 10000, "currency": "INR", "receipt": receipt, "status": status,
+        }
+        with patch("payments.services.get_razorpay_client", return_value=client):
+            process_online_refund(self.payment.pk)
+        self.payment.refresh_from_db()
+        return client.payment.refund.return_value.copy()
+
+    def make_return_attempt(self):
+        self.order.order_status = "delivered"
+        self.order.save(update_fields=["order_status"])
+        self.payment.payment_status = "paid"
+        self.payment.save(update_fields=["payment_status"])
+        return_request = ReturnRequest.objects.create(
+            order=self.order, reason="Return for refund", return_type="refund",
+            refund_method="original_payment", status="refund_processing",
+            refund_status="processing", approved_refund_amount=Decimal("25.00"),
+            refunded_amount=Decimal("0.00"),
+        )
+        ReturnItem.objects.create(
+            return_request=return_request, order_item=self.item,
+            quantity=1, refund_amount=Decimal("25.00"),
+        )
+        attempt = RefundAttempt.objects.create(
+            payment=self.payment, return_request=return_request,
+            amount=Decimal("25.00"), receipt="ret-webhook-regression",
+            operation_reference=uuid4(), gateway_refund_id="rfnd_return_webhook",
+            status="processing",
+        )
+        return return_request, attempt
+
+    def test_cancellation_refund_webhook_reconciles_and_duplicate_is_idempotent(self):
+        refund = self.cancellation_refund()
+        refund["status"] = "processed"
+        with patch("promotions.services.release_order_coupon") as release_coupon, \
+             patch("payments.services.get_razorpay_client") as gateway:
+            response = self.deliver("refund.processed", refund)
+            duplicate = self.deliver("refund.processed", refund)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(duplicate.status_code, 200, duplicate.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.payment_status, "refunded")
+        self.assertEqual(self.payment.razorpay_refund_id, refund["id"])
+        release_coupon.assert_called_once()
+        gateway.assert_not_called()
+
+    def test_return_refund_webhook_is_reconciled_once(self):
+        return_request, attempt = self.make_return_attempt()
+        refund = {
+            "id": attempt.gateway_refund_id, "payment_id": self.payment.razorpay_payment_id,
+            "amount": 2500, "currency": "INR", "receipt": attempt.receipt,
+            "status": "processed",
+        }
+        first = self.deliver("refund.processed", refund)
+        duplicate = self.deliver("refund.processed", refund)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(duplicate.status_code, 200, duplicate.data)
+        attempt.refresh_from_db()
+        return_request.refresh_from_db()
+        self.assertEqual(attempt.status, "successful")
+        self.assertEqual(return_request.status, "refunded")
+        self.assertEqual(ReturnTracking.objects.filter(return_request=return_request, status="refunded").count(), 1)
+
+    def test_cancellation_failure_then_processed_event_and_late_failure(self):
+        refund = self.cancellation_refund()
+        failed = {**refund, "status": "failed"}
+        processed = {**refund, "status": "processed"}
+        with patch("promotions.services.release_order_coupon") as release_coupon:
+            first_failure = self.deliver("refund.failed", failed)
+            duplicate_failure = self.deliver("refund.failed", failed)
+            success = self.deliver("refund.processed", processed)
+            out_of_order_failure = self.deliver("refund.failed", failed)
+        self.assertEqual(first_failure.status_code, 200, first_failure.data)
+        self.assertEqual(duplicate_failure.status_code, 200, duplicate_failure.data)
+        self.assertEqual(success.status_code, 200, success.data)
+        self.assertEqual(out_of_order_failure.status_code, 200, out_of_order_failure.data)
+        self.payment.refresh_from_db()
+        self.assertEqual(self.payment.payment_status, "refunded")
+        release_coupon.assert_called_once()
+
+    def test_return_refund_failure_is_recorded(self):
+        return_request, attempt = self.make_return_attempt()
+        refund = {
+            "id": attempt.gateway_refund_id, "payment_id": self.payment.razorpay_payment_id,
+            "amount": 2500, "currency": "INR", "receipt": attempt.receipt,
+            "status": "failed",
+        }
+        response = self.deliver("refund.failed", refund)
+        self.assertEqual(response.status_code, 200, response.data)
+        attempt.refresh_from_db()
+        return_request.refresh_from_db()
+        self.assertEqual(attempt.status, "failed")
+        self.assertEqual(return_request.status, "refund_failed")
+
+    def test_invalid_refund_identifiers_amount_and_receipt_conflict(self):
+        _, attempt = self.make_return_attempt()
+        refund = {
+            "id": attempt.gateway_refund_id, "payment_id": self.payment.razorpay_payment_id,
+            "amount": 2500, "currency": "INR", "receipt": attempt.receipt,
+            "status": "processed",
+        }
+        invalid_events = (
+            {**refund, "id": "rfnd-other"},
+            {**refund, "payment_id": "pay-other"},
+            {**refund, "amount": 2501},
+            {**refund, "receipt": "ret-other"},
+        )
+        for invalid in invalid_events:
+            with self.subTest(invalid=invalid):
+                response = self.deliver("refund.processed", invalid)
+                self.assertEqual(response.status_code, 409, response.data)
+        attempt.refresh_from_db()
+        self.assertEqual(attempt.status, "processing")

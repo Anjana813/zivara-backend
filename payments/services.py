@@ -2338,19 +2338,99 @@ def _submit_or_reconcile_return_refund(attempt_id, *, allow_submit=False):
         return attempt
 
 
-def apply_verified_refund_webhook(refund):
-    """Apply a signed Razorpay refund event only when all identifiers match."""
-    attempt = RefundAttempt.objects.filter(gateway_refund_id=refund.get("id")).select_related("payment").first()
-    if not attempt and refund.get("receipt"):
-        attempt = RefundAttempt.objects.filter(receipt=refund["receipt"]).select_related("payment").first()
-    if not attempt or refund.get("payment_id") != attempt.payment.razorpay_payment_id:
+def apply_verified_refund_webhook(refund, *, event):
+    """Reconcile signed cancellation and product-return refund events.
+
+    Cancellation refunds are stored directly on Payment and use the stable
+    ``zivara_refund_{payment.id}`` receipt. Return refunds use RefundAttempt.
+    Neither path calls Razorpay or initiates a new financial operation.
+    """
+    expected_status = {
+        "refund.processed": "processed",
+        "refund.failed": "failed",
+    }.get(event)
+    refund_id = refund.get("id")
+    payment_id = refund.get("payment_id")
+    receipt = refund.get("receipt")
+    amount = refund.get("amount")
+    if (not expected_status or refund.get("status") != expected_status
+            or not isinstance(refund_id, str) or not refund_id
+            or not isinstance(payment_id, str) or not payment_id
+            or not isinstance(receipt, str) or not receipt
+            or type(amount) is not int or amount <= 0
+            or refund.get("currency") != "INR"):
         return False
-    if (refund.get("amount") != convert_to_paise(attempt.amount)
-            or refund.get("currency") != "INR"
-            or (refund.get("receipt") and refund.get("receipt") != attempt.receipt)):
+
+    # Product-return refunds have a per-operation receipt and are reconciled
+    # through their RefundAttempt. Reject a changed gateway ID even if the
+    # receipt still identifies the local attempt.
+    attempt = RefundAttempt.objects.filter(gateway_refund_id=refund_id).select_related("payment").first()
+    if not attempt:
+        attempt = RefundAttempt.objects.filter(receipt=receipt).select_related("payment").first()
+    if attempt:
+        if (attempt.gateway_refund_id and attempt.gateway_refund_id != refund_id
+                or payment_id != attempt.payment.razorpay_payment_id
+                or amount != convert_to_paise(attempt.amount)
+                or receipt != attempt.receipt):
+            return False
+        _record_return_refund_response(attempt.pk, refund)
+        return True
+
+    # Cancellation refunds have no RefundAttempt. Resolve the original tender
+    # first, then acquire locks in the same Order -> Payment order used by the
+    # cancellation and refund services.
+    payment_key = Payment.objects.filter(
+        payment_method="Online", razorpay_payment_id=payment_id,
+    ).values("pk", "order_id", "razorpay_refund_id").first()
+    if not payment_key:
         return False
-    _record_return_refund_response(attempt.pk, refund)
-    return True
+    expected_receipt = f"zivara_refund_{payment_key['pk']}"
+    if receipt != expected_receipt:
+        return False
+
+    try:
+        with transaction.atomic():
+            order = Order.objects.select_for_update().filter(pk=payment_key["order_id"]).first()
+            if not order:
+                return False
+            payment = Payment.objects.select_for_update().filter(
+                pk=payment_key["pk"], order=order, payment_method="Online",
+            ).first()
+            if not payment:
+                return False
+            if (payment.razorpay_payment_id != payment_id
+                    or not payment.razorpay_order_id
+                    or not payment.paid_at
+                    or order.order_status not in ("cancelled", "returned")
+                    or payment.payment_status not in ("refund_pending", "refund_failed", "refunded")
+                    or amount != convert_to_paise(payment.amount)
+                    or receipt != f"zivara_refund_{payment.pk}"):
+                return False
+            if (payment.razorpay_refund_id
+                    and payment.razorpay_refund_id != refund_id):
+                return False
+            if Payment.objects.filter(razorpay_refund_id=refund_id).exclude(pk=payment.pk).exists():
+                return False
+
+            was_refunded = payment.payment_status == "refunded"
+            payment.razorpay_refund_id = refund_id
+            # A late failure must never downgrade a refund already confirmed
+            # as processed. A later processed event may resolve a prior failure.
+            if not (was_refunded and expected_status == "failed"):
+                payment.payment_status = (
+                    "refunded" if expected_status == "processed" else "refund_failed"
+                )
+            payment.save(update_fields=["razorpay_refund_id", "payment_status", "updated_at"])
+
+            if (expected_status == "processed" and not was_refunded
+                    and order.order_status == "cancelled"):
+                from promotions.services import release_order_coupon
+                release_order_coupon(order)
+        return True
+    except IntegrityError:
+        # A concurrent event may have associated this globally unique refund
+        # ID with another local payment. Leave the conflict visible as HTTP 409.
+        return False
 
 
     # ==========================================

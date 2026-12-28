@@ -483,7 +483,7 @@ class RazorpayWebhookView(APIView):
                 .get("refund", {})
                 .get("entity", {})
             )
-            if not apply_verified_refund_webhook(refund_entity):
+            if not apply_verified_refund_webhook(refund_entity, event=event):
                 return Response(
                     {"detail": "Refund reconciliation required."},
                     status=status.HTTP_409_CONFLICT,
