@@ -79,6 +79,10 @@ class Order(models.Model):
         default=False
     )
 
+    # Direct purchases must not consume or alter unrelated cart lines when
+    # their payment is captured. This is immutable order provenance.
+    is_direct_purchase = models.BooleanField(default=False)
+
     idempotency_key = models.UUIDField(
         unique=True,
         null=True,

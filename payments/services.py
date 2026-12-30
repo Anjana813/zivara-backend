@@ -271,6 +271,7 @@ def create_pending_online_order(
     idempotency_key,
     coupon_code=None,
     wallet_amount=Decimal("0.00"),
+    direct_purchase=None,
 ):
 
     try:
@@ -301,6 +302,14 @@ def create_pending_online_order(
                     raise ValidationError({
                         "detail": "Invalid order request."
                     })
+
+                if existing_order.is_direct_purchase != bool(direct_purchase):
+                    raise ValidationError({"direct_purchase": "This payment attempt cannot be reused for a different checkout type."})
+
+                if direct_purchase:
+                    from orders.services import _idempotent_order_matches_direct_purchase
+                    if not _idempotent_order_matches_direct_purchase(existing_order, direct_purchase):
+                        raise ValidationError({"direct_purchase": "This payment attempt is already tied to different products."})
 
                 if (coupon_code or "").strip().upper() != existing_order.coupon_code_snapshot:
                     raise ValidationError({"coupon_code": "This payment attempt is already tied to a different coupon selection."})
@@ -353,23 +362,8 @@ def create_pending_online_order(
             # LOCK CUSTOMER CART
             # ==================================
 
-            cart = (
-                Cart.objects.select_for_update()
-                .filter(user=user)
-                .first()
-            )
-
-            if not cart:
-
-                raise ValidationError({
-                    "detail": "Your cart is empty."
-                })
-
-            cart_items = list(
-                CartItem.objects.select_for_update()
-                .filter(cart=cart)
-                .order_by("id")
-            )
+            from orders.services import _checkout_lines
+            cart_items, cart = _checkout_lines(user, direct_purchase, lock=True)
 
             if not cart_items:
 
@@ -521,6 +515,7 @@ def create_pending_online_order(
                 stock_deducted=False,
 
                 idempotency_key=idempotency_key,
+                is_direct_purchase=bool(direct_purchase),
             )
 
             if coupon_code:
@@ -638,6 +633,7 @@ def create_razorpay_order(
     idempotency_key,
     coupon_code=None,
     wallet_amount=Decimal("0.00"),
+    direct_purchase=None,
 ):
 
     # Create or retrieve pending ZIVARA order
@@ -650,6 +646,7 @@ def create_razorpay_order(
 
         coupon_code=coupon_code,
         wallet_amount=wallet_amount,
+        direct_purchase=direct_purchase,
     )
 
     # Initialize Razorpay client
@@ -1435,7 +1432,7 @@ def process_captured_payment(
         # REMOVE PURCHASED QUANTITY FROM CART
         # ==================================
 
-        for cart_item in cart_items:
+        for cart_item in ([] if order.is_direct_purchase else cart_items):
 
             purchased_quantity = required_stock.get(
                 cart_item.variant_id,

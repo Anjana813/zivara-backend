@@ -127,6 +127,11 @@ class CheckoutSummarySerializer(
 # 4. PLACE COD ORDER SERIALIZER
 # ==========================================
 
+class DirectPurchaseSerializer(serializers.Serializer):
+    variant_id = serializers.IntegerField(min_value=1)
+    quantity = serializers.IntegerField(min_value=1, max_value=20)
+
+
 class PlaceCODOrderSerializer(serializers.Serializer):
 
     address_id = serializers.IntegerField(
@@ -138,6 +143,7 @@ class PlaceCODOrderSerializer(serializers.Serializer):
     coupon_code = serializers.CharField(required=False, allow_blank=True, max_length=100, trim_whitespace=True)
     wallet_amount = serializers.DecimalField(max_digits=10, decimal_places=2, min_value=0, required=False, default=Decimal("0.00"))
     payment_method = serializers.ChoiceField(choices=[("COD", "COD"), ("Wallet", "Wallet")], required=False, default="COD")
+    direct_purchase = DirectPurchaseSerializer(required=False)
 
 
 # ==========================================

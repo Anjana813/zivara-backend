@@ -121,6 +121,7 @@ class CreateOnlinePaymentView(APIView):
 
             coupon_code=serializer.validated_data.get("coupon_code") or None,
             wallet_amount=serializer.validated_data.get("wallet_amount", 0),
+            direct_purchase=serializer.validated_data.get("direct_purchase"),
         )
 
         # ==================================

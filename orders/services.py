@@ -1,5 +1,6 @@
 from config.public_media import image_url as public_image_url
 from decimal import Decimal
+from types import SimpleNamespace
 
 from django.conf import settings
 from django.db import transaction, IntegrityError
@@ -53,17 +54,55 @@ def calculate_shipping_charge(subtotal):
 # 1. CHECKOUT SUMMARY
 # ==========================================
 
-def get_checkout_summary(user, coupon_code=None):
+def _direct_purchase_lines(user, direct_purchase, *, lock=False):
+    """Build a one-item checkout selection without touching the customer's cart."""
+    if not direct_purchase:
+        return None
+    variant_id = direct_purchase.get("variant_id")
+    quantity = direct_purchase.get("quantity")
+    if not isinstance(variant_id, int) or variant_id < 1 or not isinstance(quantity, int) or not 1 <= quantity <= 20:
+        raise ValidationError({"direct_purchase": "Select a valid product variant and quantity (1–20)."})
+    queryset = ProductVariant.objects.select_related("product", "product__category")
+    if lock:
+        queryset = queryset.select_for_update(of=("self",))
+    variant = queryset.filter(pk=variant_id).first()
+    if not variant:
+        raise ValidationError({"direct_purchase": "This product variant is unavailable."})
+    product = variant.product
+    if not product.is_active or product.is_deleted or not variant.is_active or not product.category.is_active or product.category.is_deleted:
+        raise ValidationError({"direct_purchase": "This product variant is unavailable."})
+    available = variant.stock - get_reserved_quantity(variant.pk)
+    if quantity > available:
+        raise ValidationError({"direct_purchase": f"Only {max(0, available)} items are currently available."})
+    return [SimpleNamespace(id=-variant.pk, variant=variant, variant_id=variant.pk, quantity=quantity)]
 
-    cart_items = list(
-        CartItem.objects.filter(
-            cart__user=user
-        ).select_related(
-            "variant",
-            "variant__product",
-            "variant__product__category"
-        ).order_by("id")
-    )
+
+def _checkout_lines(user, direct_purchase=None, *, lock=False):
+    if direct_purchase:
+        return _direct_purchase_lines(user, direct_purchase, lock=lock), None
+    cart_queryset = Cart.objects
+    if lock:
+        cart_queryset = cart_queryset.select_for_update()
+    cart = cart_queryset.filter(user=user).first()
+    if not cart:
+        return [], None
+    items_queryset = CartItem.objects
+    if lock:
+        items_queryset = items_queryset.select_for_update()
+    items = list(items_queryset.filter(cart=cart).select_related("variant", "variant__product", "variant__product__category").order_by("id"))
+    return items, cart
+
+
+def _idempotent_order_matches_direct_purchase(order, direct_purchase):
+    if not direct_purchase:
+        return True
+    rows = list(order.items.order_by("variant_id").values_list("variant_id", "quantity"))
+    return rows == [(direct_purchase["variant_id"], direct_purchase["quantity"])]
+
+
+def get_checkout_summary(user, coupon_code=None, direct_purchase=None):
+
+    cart_items, _ = _checkout_lines(user, direct_purchase)
 
     if not cart_items:
         raise ValidationError({
@@ -212,6 +251,7 @@ def create_cod_order(
     coupon_code=None,
     wallet_amount=Decimal("0.00"),
     payment_method="COD",
+    direct_purchase=None,
 ):
 
     try:
@@ -248,6 +288,12 @@ def create_cod_order(
                     raise ValidationError({
                         "detail": "Invalid order request."
                     })
+
+                if existing_order.is_direct_purchase != bool(direct_purchase):
+                    raise ValidationError({"direct_purchase": "This order request cannot be reused for a different checkout type."})
+
+                if not _idempotent_order_matches_direct_purchase(existing_order, direct_purchase):
+                    raise ValidationError({"direct_purchase": "This order request is already tied to different products."})
 
                 if (coupon_code or "").strip().upper() != existing_order.coupon_code_snapshot:
                     raise ValidationError({"coupon_code": "This order request is already tied to a different coupon selection."})
@@ -292,27 +338,7 @@ def create_cod_order(
             # LOCK CUSTOMER CART
             # ==================================
 
-            cart = (
-                Cart.objects.select_for_update()
-                .filter(user=user)
-                .first()
-            )
-
-            if not cart:
-
-                raise ValidationError({
-                    "detail": "Your cart is empty."
-                })
-
-            # ==================================
-            # LOCK CART ITEMS
-            # ==================================
-
-            cart_items = list(
-                CartItem.objects.select_for_update()
-                .filter(cart=cart)
-                .order_by("id")
-            )
+            cart_items, cart = _checkout_lines(user, direct_purchase, lock=True)
 
             if not cart_items:
 
@@ -464,6 +490,7 @@ def create_cod_order(
                 stock_deducted=False,
 
                 idempotency_key=idempotency_key,
+                is_direct_purchase=bool(direct_purchase),
             )
 
             if coupon_code:
@@ -569,14 +596,11 @@ def create_cod_order(
             # CLEAR PURCHASED CART ITEMS
             # ==================================
 
-            CartItem.objects.filter(
-                cart=cart,
-
-                id__in=[
-                    item.id
-                    for item in cart_items
-                ]
-            ).delete()
+            if cart is not None:
+                CartItem.objects.filter(
+                    cart=cart,
+                    id__in=[item.id for item in cart_items]
+                ).delete()
 
             return order, True
 

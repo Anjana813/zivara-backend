@@ -52,6 +52,17 @@ class ReorderInputSerializer(serializers.Serializer):
     request_key = serializers.UUIDField()
 
 
+class CheckoutQuerySerializer(serializers.Serializer):
+    coupon_code = serializers.CharField(required=False, allow_blank=True, max_length=100)
+    direct_variant_id = serializers.IntegerField(min_value=1, required=False)
+    direct_quantity = serializers.IntegerField(min_value=1, max_value=20, required=False)
+
+    def validate(self, attrs):
+        if ("direct_variant_id" in attrs) != ("direct_quantity" in attrs):
+            raise serializers.ValidationError("Both direct_variant_id and direct_quantity are required.")
+        return attrs
+
+
 class ReorderView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -96,9 +107,16 @@ class CheckoutView(APIView):
         # FETCH CHECKOUT SUMMARY
         # ==================================
 
+        query = CheckoutQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        values = query.validated_data
         summary = get_checkout_summary(
             user,
-            request.query_params.get("coupon_code", "").strip(),
+            values.get("coupon_code", "").strip(),
+            direct_purchase=(
+                {"variant_id": values["direct_variant_id"], "quantity": values["direct_quantity"]}
+                if "direct_variant_id" in values else None
+            ),
         )
 
         summary_serializer = CheckoutSummarySerializer(
@@ -222,6 +240,7 @@ class PlaceCODOrderView(APIView):
             coupon_code=serializer.validated_data.get("coupon_code") or None,
             wallet_amount=serializer.validated_data.get("wallet_amount", 0),
             payment_method=serializer.validated_data.get("payment_method", "COD"),
+            direct_purchase=serializer.validated_data.get("direct_purchase"),
         )
 
         # ==================================
