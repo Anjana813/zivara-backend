@@ -1101,13 +1101,16 @@ class ProductStatisticsView(APIView):
 # =========================================
 
 
-def customer_available_variants():
+def customer_available_variants(*, include_unavailable=False):
     reserved = StockMovement.objects.filter(variant_id=OuterRef("pk")).order_by().values("variant_id").annotate(
         total=Sum("reserved_quantity_delta")
     ).values("total")[:1]
-    return ProductVariant.objects.filter(is_active=True).annotate(
+    queryset = ProductVariant.objects.filter(is_active=True).annotate(
         reserved_quantity=Coalesce(Subquery(reserved, output_field=IntegerField()), Value(0))
-    ).filter(stock__gt=F("reserved_quantity"))
+    )
+    if not include_unavailable:
+        queryset = queryset.filter(stock__gt=F("reserved_quantity"))
+    return queryset
 
 
 class CustomerProductListView(generics.ListAPIView):
@@ -1429,7 +1432,7 @@ class CustomerProductDetailView(generics.RetrieveAPIView):
 
     def get_queryset(self):
 
-        active_variants = ProductVariant.objects.filter(is_active=True).order_by("id")
+        active_variants = customer_available_variants(include_unavailable=True).order_by("id")
 
         available_variant_exists = customer_available_variants().filter(product_id=OuterRef("pk"))
 

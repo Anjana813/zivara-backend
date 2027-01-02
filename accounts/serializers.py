@@ -93,6 +93,10 @@ class CommittedOTPVerificationMixin:
 
 class RegistrationSerializer(serializers.ModelSerializer):
 
+    # Explicit declaration avoids ModelSerializer's email UniqueValidator,
+    # which would expose account existence before the generic registration response.
+    email = serializers.EmailField(required=True)
+
     phone = serializers.CharField(
         required=True,
         allow_blank=False,
@@ -132,13 +136,7 @@ class RegistrationSerializer(serializers.ModelSerializer):
         return validate_indian_mobile(value)
 
     def validate_email(self, value):
-
-        if User.objects.filter(email__iexact=value).exists():
-            raise serializers.ValidationError(
-                "An account with this email already exists."
-            )
-
-        return value
+        return value.strip().casefold()
 
     def validate_referral_code(self, value):
         if not value:
@@ -236,22 +234,22 @@ class OTPVerificationSerializer(CommittedOTPVerificationMixin, serializers.Seria
 
         if not user:
             raise serializers.ValidationError({
-                "email": "No account found with this email."
+                "otp": "Invalid or expired verification code."
             })
 
         if user.is_admin or user.is_staff or user.is_superuser:
             raise serializers.ValidationError({
-                "email": "This account is not eligible for customer registration."
+                "otp": "Invalid or expired verification code."
             })
 
         if user.is_blocked:
             raise serializers.ValidationError({
-                "email": "Your account has been blocked. Please contact support."
+                "otp": "Invalid or expired verification code."
             })
 
         if user.is_active:
             raise serializers.ValidationError({
-                "email": "This account is already verified."
+                "otp": "Invalid or expired verification code."
             })
 
         # Retrieve latest registration OTP
@@ -568,25 +566,25 @@ class PasswordResetOTPSerializer(CommittedOTPVerificationMixin, serializers.Seri
         if not user:
 
             raise serializers.ValidationError({
-                "email": "No account found with this email."
+                "otp": "Invalid or expired verification code."
             })
 
         if user.is_admin or user.is_staff or user.is_superuser:
 
             raise serializers.ValidationError({
-                "email": "This account is not eligible for customer password reset."
+                "otp": "Invalid or expired verification code."
             })
 
         if user.is_blocked:
 
             raise serializers.ValidationError({
-                "email": "Your account has been blocked. Please contact support."
+                "otp": "Invalid or expired verification code."
             })
 
         if not user.is_active:
 
             raise serializers.ValidationError({
-                "email": "This account is not active."
+                "otp": "Invalid or expired verification code."
             })
 
         # Retrieve latest password reset OTP
@@ -704,19 +702,19 @@ class ResetPasswordSerializer(serializers.Serializer):
         except User.DoesNotExist:
 
             raise serializers.ValidationError({
-                "email": "No account found with this email."
+                "reset_token": "Invalid, expired or already used reset token."
             })
 
         if user.is_blocked:
 
             raise serializers.ValidationError({
-                "email": "Your account has been blocked. Please contact support."
+                "reset_token": "Invalid, expired or already used reset token."
             })
 
         if not user.is_active:
 
             raise serializers.ValidationError({
-                "email": "This account is not active."
+                "reset_token": "Invalid, expired or already used reset token."
             })
 
         # Hash received reset token
@@ -737,7 +735,7 @@ class ResetPasswordSerializer(serializers.Serializer):
         if not otp_record:
 
             raise serializers.ValidationError({
-                "reset_token": "Invalid reset token. Please verify your OTP."
+                "reset_token": "Invalid, expired or already used reset token."
             })
 
         # Validate reset token expiry
@@ -748,7 +746,7 @@ class ResetPasswordSerializer(serializers.Serializer):
         ):
 
             raise serializers.ValidationError({
-                "reset_token": "Reset token has expired. Please request a new OTP."
+                "reset_token": "Invalid, expired or already used reset token."
             })
 
         try:

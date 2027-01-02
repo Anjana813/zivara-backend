@@ -11,7 +11,7 @@ from rest_framework.views import APIView
 from accounts.permissions import IsAdminUser
 from .models import Coupon, CouponUsage
 from .serializers import CouponAdminSerializer, CouponPreviewInputSerializer, PublicCouponSerializer
-from .services import preview_coupon_for_cart
+from .services import preview_coupon_for_cart, preview_coupon_for_direct_purchase
 
 
 class CouponPagination(PageNumberPagination):
@@ -101,7 +101,17 @@ class ValidateCartCouponView(APIView):
             raise PermissionDenied("You cannot apply customer coupons.")
         serializer = CouponPreviewInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        coupon, subtotal, discount = preview_coupon_for_cart(user, serializer.validated_data["code"])
+        values = serializer.validated_data
+        direct_purchase = (
+            {"variant_id": values["direct_variant_id"], "quantity": values["direct_quantity"]}
+            if "direct_variant_id" in values else None
+        )
+        if direct_purchase:
+            coupon, subtotal, discount = preview_coupon_for_direct_purchase(
+                user, values["code"], direct_purchase
+            )
+        else:
+            coupon, subtotal, discount = preview_coupon_for_cart(user, values["code"])
         return Response({
             "coupon": {
                 "id": coupon.pk,

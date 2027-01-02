@@ -15,7 +15,12 @@ from .review_summary import ProductReviewSummaryListSerializer, review_summaries
 
 
 def customer_available_stock(variant):
-    return max(0, variant.stock - get_reserved_quantity(variant.pk))
+    # Customer product querysets annotate reservation totals so serializers can
+    # render stock without issuing one aggregate query per variant.
+    reserved = getattr(variant, "reserved_quantity", None)
+    if reserved is None:
+        reserved = get_reserved_quantity(variant.pk)
+    return max(0, variant.stock - reserved)
 
 
 # =========================================

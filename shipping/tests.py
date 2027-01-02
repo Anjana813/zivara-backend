@@ -3,6 +3,7 @@ from io import StringIO
 from threading import Event
 from unittest.mock import patch
 
+from django.db import connections
 from django.test import override_settings
 from django.core.management import call_command
 from django.utils import timezone
@@ -225,6 +226,7 @@ class AdminShippingTests(APITransactionTestCase):
         shipment = self.make_shipment()
         started = Event()
         release = Event()
+        worker_connection_closed = []
         provider_response = {
             "tracking_status": {"status": "TRANSIT", "status_date": "2026-12-12T10:00:00Z"},
             "tracking_history": [],
@@ -235,15 +237,27 @@ class AdminShippingTests(APITransactionTestCase):
             release.wait(timeout=5)
             return provider_response
 
+        def sync_in_worker():
+            try:
+                return sync_shipment_tracking(shipment.pk)
+            finally:
+                # Django connections are thread-local. The main test runner
+                # cannot close a connection retained by this executor worker.
+                connections.close_all()
+                worker_connection_closed.append(
+                    connections["default"].connection is None
+                )
+
         with patch("shipping.services.ShippoService.get_test_tracking", side_effect=delayed_response) as provider:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                first = pool.submit(sync_shipment_tracking, shipment.pk)
+                first = pool.submit(sync_in_worker)
                 self.assertTrue(started.wait(timeout=5))
                 second = sync_shipment_tracking(shipment.pk)
                 self.assertFalse(second["synced"])
                 self.assertEqual(second["skip_reason"], "sync_in_progress")
                 release.set()
                 self.assertTrue(first.result(timeout=5)["synced"])
+            self.assertEqual(worker_connection_closed, [True])
             provider.assert_called_once_with("SHIPPO_TRANSIT")
 
     def test_customer_can_only_read_shipments_for_their_own_order(self):

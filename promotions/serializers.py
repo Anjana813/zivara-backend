@@ -77,6 +77,17 @@ class CouponAdminSerializer(serializers.ModelSerializer):
 
 class CouponPreviewInputSerializer(serializers.Serializer):
     code = serializers.CharField(max_length=100, trim_whitespace=True, allow_blank=False)
+    direct_variant_id = serializers.IntegerField(min_value=1, required=False)
+    direct_quantity = serializers.IntegerField(min_value=1, max_value=20, required=False)
+
+    def validate(self, attrs):
+        has_variant = "direct_variant_id" in attrs
+        has_quantity = "direct_quantity" in attrs
+        if has_variant != has_quantity:
+            raise serializers.ValidationError({
+                "direct_purchase": "Both direct variant and quantity are required."
+            })
+        return attrs
 
 
 class PublicCouponSerializer(serializers.ModelSerializer):

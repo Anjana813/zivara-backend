@@ -189,3 +189,12 @@ def preview_coupon_for_cart(user, code):
     coupon, discount = validate_coupon(code, subtotal, user)
     return coupon, subtotal, discount
 
+
+def preview_coupon_for_direct_purchase(user, code, direct_purchase):
+    """Validate against the selected Buy It Now item using current server prices."""
+    from orders.services import get_checkout_summary
+
+    summary = get_checkout_summary(user, direct_purchase=direct_purchase)
+    coupon, discount = validate_coupon(code, summary["subtotal"], user)
+    return coupon, summary["subtotal"], discount
+

@@ -130,6 +130,19 @@ class RegistrationView(AuthRateLimitedMixin, generics.CreateAPIView):
 
         serializer.is_valid(raise_exception=True)
 
+        # Keep this response identical for new and already-registered email
+        # addresses so registration cannot be used to enumerate accounts.
+        email = serializer.validated_data["email"]
+        expires_at = timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES)
+        generic_response = {
+            "message": (
+                "If registration can proceed, verification instructions will be sent. "
+                "If no code arrives, try signing in or account recovery."
+            ),
+            "email": email,
+            "expires_at": expires_at.isoformat(),
+        }
+
         try:
 
             with transaction.atomic():
@@ -140,12 +153,6 @@ class RegistrationView(AuthRateLimitedMixin, generics.CreateAPIView):
 
                 otp = str(
                     secrets.randbelow(900000) + 100000
-                )
-
-                # Set OTP expiry
-
-                expires_at = timezone.now() + timedelta(
-                    minutes=OTP_EXPIRY_MINUTES
                 )
 
                 # Store hashed OTP only
@@ -181,25 +188,12 @@ class RegistrationView(AuthRateLimitedMixin, generics.CreateAPIView):
         except IntegrityError:
 
             return Response(
-                {
-                    "email": [
-                        "Unable to register. "
-                        "Please check your email address."
-                    ]
-                },
-                status=status.HTTP_400_BAD_REQUEST
+                generic_response,
+                status=status.HTTP_201_CREATED,
             )
 
         return Response(
-            {
-                "message": (
-                    "Registration successful. "
-                    "OTP has been sent to your email."
-                ),
-                "user_id": user.id,
-                "email": user.email,
-                "expires_at": expires_at.isoformat(),
-            },
+            generic_response,
             status=status.HTTP_201_CREATED
         )
 
@@ -238,6 +232,17 @@ class ResendOTPView(AuthRateLimitedMixin, generics.GenericAPIView):
 
     permission_classes = [AllowAny]
 
+    @staticmethod
+    def generic_response():
+        expires_at = timezone.now() + timedelta(minutes=OTP_EXPIRY_MINUTES)
+        return Response(
+            {
+                "message": "If an eligible registration exists, check your inbox for a verification code.",
+                "expires_at": expires_at.isoformat(),
+            },
+            status=status.HTTP_200_OK,
+        )
+
     def post(self, request, *args, **kwargs):
 
         email = request.data.get("email")
@@ -265,50 +270,20 @@ class ResendOTPView(AuthRateLimitedMixin, generics.GenericAPIView):
                 )
 
                 if not user:
-
-                    return Response(
-                        {
-                            "error":
-                                "No account found with this email."
-                        },
-                        status=status.HTTP_404_NOT_FOUND
-                    )
+                    return self.generic_response()
 
                 if (
                     user.is_admin
                     or user.is_staff
                     or user.is_superuser
                 ):
-
-                    return Response(
-                        {
-                            "error":
-                                "This account is not eligible."
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                    return self.generic_response()
 
                 if user.is_blocked:
-
-                    return Response(
-                        {
-                            "error": (
-                                "Your account has been blocked. "
-                                "Please contact support."
-                            )
-                        },
-                        status=status.HTTP_403_FORBIDDEN
-                    )
+                    return self.generic_response()
 
                 if user.is_active:
-
-                    return Response(
-                        {
-                            "error":
-                                "This account is already verified."
-                        },
-                        status=status.HTTP_400_BAD_REQUEST
-                    )
+                    return self.generic_response()
 
                 # Retrieve latest OTP
 
@@ -336,16 +311,7 @@ class ResendOTPView(AuthRateLimitedMixin, generics.GenericAPIView):
                     )
 
                     if timezone.now() < resend_at:
-
-                        return Response(
-                            {
-                                "error": (
-                                    "Please wait 60 seconds "
-                                    "before requesting another OTP."
-                                )
-                            },
-                            status=status.HTTP_429_TOO_MANY_REQUESTS
-                        )
+                        return self.generic_response()
 
                 # Invalidate previous OTPs
 
@@ -397,9 +363,7 @@ class ResendOTPView(AuthRateLimitedMixin, generics.GenericAPIView):
 
         return Response(
             {
-                "message": (
-                    "A new OTP has been sent to your email."
-                ),
+                "message": "If an eligible registration exists, check your inbox for a verification code.",
                 "expires_at": expires_at.isoformat(),
             },
             status=status.HTTP_200_OK

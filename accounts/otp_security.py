@@ -50,15 +50,15 @@ def issuance_attempts(record):
 def otp_verification_error(record, otp):
     """Return an error so callers can commit failed attempts before responding."""
     if not record:
-        return ValidationError({"otp": "OTP not found. Please request a new OTP."})
+        return ValidationError({"otp": "Invalid or expired verification code."})
     if getattr(record, "is_verified", False):
-        return ValidationError({"otp": "This OTP has already been verified."})
+        return ValidationError({"otp": "Invalid or expired verification code."})
     if record.attempts >= MAX_FAILED_ATTEMPTS:
         return limit_error(record)
     if timezone.now() >= record.expires_at:
-        return ValidationError({"otp": "OTP has expired. Please request a new OTP."})
+        return ValidationError({"otp": "Invalid or expired verification code."})
     if not record.otp_hash:
-        return ValidationError({"otp": "Please request a new OTP."})
+        return ValidationError({"otp": "Invalid or expired verification code."})
     if check_password(otp, record.otp_hash):
         return None
     record.attempts += 1
@@ -70,4 +70,4 @@ def otp_verification_error(record, otp):
     record.save(update_fields=fields)
     if record.attempts >= MAX_FAILED_ATTEMPTS:
         return limit_error(record)
-    return ValidationError({"otp": "Invalid OTP."})
+    return ValidationError({"otp": "Invalid or expired verification code."})

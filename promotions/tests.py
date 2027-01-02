@@ -141,6 +141,70 @@ class CouponModuleTests(TransactionTestCase):
         self.assertEqual(self.coupon.used_count, 1)
         self.assertEqual(CouponUsage.objects.get(order=order).status, "redeemed")
 
+    def test_available_coupon_api_filters_inactive_expired_and_exhausted_offers(self):
+        self.make_coupon(code="INACTIVE", is_active=False)
+        self.make_coupon(code="EXPIRED", expiry_date=timezone.now() - timedelta(seconds=1))
+        self.make_coupon(code="EXHAUSTED", usage_limit=1, used_count=1)
+        self.make_coupon(code="UPCOMING", start_date=timezone.now() + timedelta(days=1))
+        client = APIClient()
+        client.force_authenticate(self.customer)
+
+        response = client.get("/api/promotions/available/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        visible = {item["code"]: item for item in response.data}
+        self.assertEqual(set(visible), {"WELCOME10", "UPCOMING"})
+        self.assertFalse(visible["UPCOMING"]["eligible"])
+        self.assertNotIn("used_count", visible["WELCOME10"])
+
+    def test_admin_coupon_creation_and_activation_control_public_visibility(self):
+        client = APIClient()
+        client.force_authenticate(self.admin)
+        response = client.post("/api/adminpanel/coupons/", {
+            "code": "ADMINOFFER", "description": "Created by admin",
+            "discount_type": "fixed", "discount_value": "50.00",
+            "min_order_amount": "100.00", "usage_limit": 20,
+            "per_user_limit": 1, "customer_type": "all", "is_active": False,
+        }, format="json")
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        coupon_id = response.data["id"]
+
+        public = self.client.get("/api/promotions/available/")
+        self.assertNotIn("ADMINOFFER", {item["code"] for item in public.data})
+        activated = client.patch(
+            f"/api/adminpanel/coupons/{coupon_id}/", {"is_active": True}, format="json"
+        )
+        self.assertEqual(activated.status_code, status.HTTP_200_OK, activated.data)
+        public = self.client.get("/api/promotions/available/")
+        self.assertIn("ADMINOFFER", {item["code"] for item in public.data})
+
+    def test_buy_now_coupon_preview_uses_selected_item_when_cart_is_empty(self):
+        CartItem.objects.filter(cart=self.cart).delete()
+        direct_variant = ProductVariant.objects.create(
+            product=self.product, colour="Silver", price="600.00", stock=5,
+        )
+        client = APIClient()
+        client.force_authenticate(self.customer)
+
+        response = client.post("/api/promotions/validate/", {
+            "code": "welcome10",
+            "direct_variant_id": direct_variant.pk,
+            "direct_quantity": 1,
+        }, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertEqual(response.data["subtotal"], "600.00")
+        self.assertEqual(response.data["coupon_discount"], "60.00")
+        self.assertEqual(CouponUsage.objects.count(), 0)
+
+    def test_buy_now_coupon_preview_rejects_incomplete_selection(self):
+        client = APIClient()
+        client.force_authenticate(self.customer)
+        response = client.post("/api/promotions/validate/", {
+            "code": "welcome10", "direct_variant_id": self.variant.pk,
+        }, format="json")
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
     def test_full_cod_cancellation_releases_redemption_once(self):
         from orders.services import cancel_customer_order
         key = uuid4()

@@ -105,6 +105,74 @@ class OTPAttemptTests(APITestCase):
         self.assertIn("reset_token", response.data)
         self.assertEqual(self.verify(reset=True).status_code, 400)
 
+    def test_password_recovery_errors_do_not_disclose_account_or_token_state(self):
+        self.user(active=True)
+        unknown_email = "unknown@example.test"
+
+        unknown_otp = self.client.post(
+            reverse("verify_reset_otp"),
+            {"email": unknown_email, "otp": "123456"},
+            format="json",
+        )
+        known_without_challenge = self.client.post(
+            reverse("verify_reset_otp"),
+            {"email": "otp@example.test", "otp": "123456"},
+            format="json",
+        )
+        self.assertEqual(unknown_otp.status_code, known_without_challenge.status_code)
+        self.assertEqual(unknown_otp.data, known_without_challenge.data)
+
+        reset_payload = {
+            "reset_token": "not-a-valid-reset-token",
+            "new_password": "A Strong New Password 2026!",
+            "confirm_password": "A Strong New Password 2026!",
+        }
+        unknown_reset = self.client.post(
+            reverse("reset_password"),
+            {**reset_payload, "email": unknown_email},
+            format="json",
+        )
+        known_without_token = self.client.post(
+            reverse("reset_password"),
+            {**reset_payload, "email": "otp@example.test"},
+            format="json",
+        )
+        self.assertEqual(unknown_reset.status_code, known_without_token.status_code)
+        self.assertEqual(unknown_reset.data, known_without_token.data)
+
+    def test_registration_duplicate_email_uses_the_generic_success_contract(self):
+        from unittest.mock import patch
+
+        registration = {
+            "full_name": "Registration Customer",
+            "email": "new-registration@example.test",
+            "phone": "9876543210",
+            "password": "ZivaraSecurePassword2026!",
+            "confirm_password": "ZivaraSecurePassword2026!",
+        }
+        with patch("accounts.views.send_customer_otp_email"):
+            first = self.client.post(reverse("register"), registration, format="json")
+            duplicate = self.client.post(reverse("register"), registration, format="json")
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(duplicate.status_code, first.status_code)
+        self.assertEqual(duplicate.data.keys(), first.data.keys())
+        self.assertEqual(duplicate.data["message"], first.data["message"])
+        self.assertNotIn("user_id", duplicate.data)
+        self.assertEqual(User.objects.filter(email__iexact=registration["email"]).count(), 1)
+
+    def test_registration_resend_does_not_disclose_account_eligibility(self):
+        self.user(active=True)
+        unknown = self.client.post(
+            reverse("resend_otp"), {"email": "unknown@example.test"}, format="json"
+        )
+        active = self.client.post(
+            reverse("resend_otp"), {"email": "otp@example.test"}, format="json"
+        )
+        self.assertEqual(unknown.status_code, active.status_code)
+        self.assertEqual(unknown.status_code, 200)
+        self.assertEqual(unknown.data["message"], active.data["message"])
+
     def test_reset_resend_cannot_clear_exhaustion(self):
         user = self.user(active=True)
         challenge = self.challenge(user, "password_reset")
